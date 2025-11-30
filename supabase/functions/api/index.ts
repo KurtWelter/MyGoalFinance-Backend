@@ -3,6 +3,8 @@
 // recommendations, chat con GROQ y push).
 
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import * as XLSX from "npm:xlsx";
+import { parse as parseCsv } from "npm:csv-parse/sync";
 
 /* ───────────────────────────── Tipos y helpers base ───────────────────────────── */
 
@@ -100,7 +102,7 @@ async function ensureProfileId(ctx: Ctx): Promise<number> {
     .insert({
       id_supabase: ctx.user.id,
       email: ctx.user.email ?? null,
-      name: safeName, // ⬅️ evita error NOT NULL
+      name: safeName,
     })
     .select("id")
     .single();
@@ -140,7 +142,6 @@ async function authRegister(req: Request, ctx: Ctx) {
     password,
     options: {
       data: { name },
-      // 🔗 clave para abrir tu app tras confirmar el correo
       emailRedirectTo: EMAIL_REDIRECT_TO,
     },
   });
@@ -152,7 +153,7 @@ async function authRegister(req: Request, ctx: Ctx) {
       email: data.user?.email || email,
       requires_confirmation: true,
     },
-    201
+    201,
   );
 }
 
@@ -224,8 +225,8 @@ async function uploadAvatar(req: Request, ctx: Ctx) {
   if (upErr) return jsonErr(upErr.message, 400);
 
   // URL pública (si el bucket es público)
-  const pub = ctx.admin.storage.from("avatars").getPublicUrl(path);
-  const publicUrl = pub?.data?.publicUrl || "";
+  const { data: pub } = ctx.admin.storage.from("avatars").getPublicUrl(path);
+  const publicUrl = (pub && (pub as any).publicUrl) || "";
 
   // Guardar en el perfil
   await ctx.admin.from("user_profile")
@@ -281,7 +282,18 @@ async function createTransaction(req: Request, ctx: Ctx) {
     String((body as any)?.occurred_at || (body as any)?.date || "").trim() ||
     new Date().toISOString().slice(0, 10);
 
-  const payload = { user_id: pid, type, amount, description, occurred_at };
+  const payload: Record<string, unknown> = {
+    user_id: pid,
+    type,
+    amount,
+    description,
+    occurred_at,
+  };
+
+  // opcionalmente aceptar category_id al crear manualmente
+  if (body && (body as any).category_id != null) {
+    payload.category_id = Number((body as any).category_id);
+  }
 
   const { data, error } = await ctx.admin
     .from("transaction")
@@ -290,7 +302,7 @@ async function createTransaction(req: Request, ctx: Ctx) {
     .single();
 
   if (error) return jsonErr(error.message, 400);
-  return jsonOK({ id: data.id }, 201);
+  return jsonOK({ id: (data as any).id }, 201);
 }
 
 async function summaryMonth(req: Request, ctx: Ctx) {
@@ -301,21 +313,262 @@ async function summaryMonth(req: Request, ctx: Ctx) {
 
   const { data, error } = await ctx.admin
     .from("transaction")
-    .select("amount")
+    .select("amount,type,category_id")
     .eq("user_id", pid)
     .gte("occurred_at", range.from)
     .lte("occurred_at", range.to);
 
   if (error) return jsonErr(error.message, 400);
 
-  let inc = 0, exp = 0;
+  let inc = 0;
+  let exp = 0;
+  const byCat = new Map<number, number>();
+
   for (const t of data || []) {
     const v = Number((t as any).amount || 0);
+    const cat = (t as any).category_id as number | null;
     if (v >= 0) inc += v;
     else exp += Math.abs(v);
+
+    if (cat != null) {
+      const prev = byCat.get(cat) ?? 0;
+      byCat.set(cat, prev + v);
+    }
   }
-  const net = inc - exp; // cuánto te queda
-  return jsonOK({ month: month || "", inc, exp, net, from: range.from, to: range.to });
+
+  const net = inc - exp;
+  const byCategory = Array.from(byCat.entries()).map(([category_id, total]) => ({
+    category_id,
+    total,
+  }));
+
+  return jsonOK({
+    month: month || "",
+    inc,
+    exp,
+    net,
+    from: range.from,
+    to: range.to,
+    byCategory,
+  });
+}
+
+/**
+ * Importar movimientos.
+ * - Puede recibir JSON: { rows: [...] }
+ * - O multipart/form-data con:
+ *    - campo "file" (Excel/CSV)
+ *    - opcionalmente campo "rows" con JSON serializado
+ */
+async function importTransactions(req: Request, ctx: Ctx) {
+  const pid = await ensureProfileId(ctx);
+  const ctype = (req.headers.get("content-type") || "").toLowerCase();
+
+  let rows: any[] = [];
+
+  if (ctype.includes("application/json") || ctype.includes("text/json")) {
+    // Modo antiguo: JSON { rows }
+    const body = await readJson(req);
+    rows = Array.isArray((body as any)?.rows) ? (body as any).rows : [];
+  } else if (ctype.includes("multipart/form-data")) {
+    // Nuevo: multipart/form-data
+    const form = await req.formData();
+
+    // 1) Si viene un campo "rows" en texto JSON, usarlo directo
+    const rowsField = form.get("rows");
+    if (typeof rowsField === "string") {
+      try {
+        const parsed = JSON.parse(rowsField);
+        if (Array.isArray(parsed)) {
+          rows = parsed;
+        }
+      } catch (e) {
+        console.log("Error parseando rows desde formData:", e);
+      }
+    }
+
+    // 2) Si no hay "rows", intentar leer archivo "file" (Excel/CSV)
+    if (!rows.length) {
+      const f = form.get("file");
+      if (f instanceof File) {
+        const buf = new Uint8Array(await f.arrayBuffer());
+        const name = (f as any).name || "";
+        const mime = f.type || "";
+        const ext = (name.split(".").pop() || "").toLowerCase();
+
+        try {
+          if (ext === "csv" || mime.includes("csv") || mime === "text/plain") {
+            const text = new TextDecoder("utf-8").decode(buf);
+            // Heurística simple para delimitador ; o ,
+            const delimiter =
+              text.includes(";") && !text.includes(",") ? ";" : ",";
+            rows = parseCsv(text, {
+              columns: true,
+              skip_empty_lines: true,
+              delimiter,
+            }) as any[];
+          } else {
+            // Asumir Excel
+            const wb = XLSX.read(buf, { type: "buffer" });
+            const sheet = wb.Sheets[wb.SheetNames[0]];
+            rows = XLSX.utils.sheet_to_json(sheet, { defval: null }) as any[];
+          }
+        } catch (e) {
+          console.log("Error parseando archivo de import:", e);
+        }
+      }
+    }
+  } else {
+    // Fallback: intentar JSON por si acaso
+    const body = await readJson(req);
+    rows = Array.isArray((body as any)?.rows) ? (body as any).rows : [];
+  }
+
+  if (!rows.length) {
+    return jsonOK({ imported: 0 });
+  }
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  const normalizeDate = (value: unknown): string => {
+    if (value instanceof Date) {
+      return value.toISOString().slice(0, 10);
+    }
+
+    if (typeof value === "number" && Number.isFinite(value)) {
+      // Serial Excel → usar UTC para evitar desfases
+      const baseMs = Date.UTC(1899, 11, 30); // 1899-12-30
+      const ms = baseMs + Math.round(value) * 86_400_000;
+      const d = new Date(ms);
+      return d.toISOString().slice(0, 10);
+    }
+
+    if (typeof value === "string") {
+      const s = value.trim();
+      if (!s) return todayIso;
+
+      // dd/mm/yyyy o dd-mm-yyyy
+      const m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+      if (m) {
+        const d = m[1].padStart(2, "0");
+        const mo = m[2].padStart(2, "0");
+        let y = m[3];
+        if (y.length === 2) y = (Number(y) >= 70 ? "19" : "20") + y;
+        const year = y.padStart(4, "0");
+        return `${year}-${mo}-${d}`;
+      }
+
+      // yyyy-mm-dd
+      const m2 = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+      if (m2) {
+        const year = m2[1];
+        const mo = m2[2].padStart(2, "0");
+        const d = m2[3].padStart(2, "0");
+        return `${year}-${mo}-${d}`;
+      }
+    }
+
+    return todayIso;
+  };
+
+  const parseAmountCLP = (raw: unknown): number | null => {
+    if (raw == null) return null;
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+
+    const s = String(raw).trim();
+    if (!s) return null;
+    const negative = s.includes("-");
+    const cleaned = s.replace(/[^0-9,]/g, "");
+    if (!cleaned) return null;
+    const integerPart = cleaned.split(",")[0];
+    const n = Number(integerPart);
+    if (!Number.isFinite(n)) return null;
+    return negative ? -n : n;
+  };
+
+  // cache categorías por nombre (lowercase)
+  const catCache = new Map<string, number>();
+
+  const getCategoryId = async (name: string): Promise<number | null> => {
+    const key = name.trim().toLowerCase();
+    if (!key) return null;
+    const cached = catCache.get(key);
+    if (cached) return cached;
+
+    const { data: existing, error } = await ctx.admin
+      .from("category")
+      .select("id")
+      .eq("name", name)
+      .limit(1)
+      .maybeSingle();
+
+    if (error) {
+      console.log("category lookup error:", error.message || error);
+    }
+
+    if (existing && (existing as any).id) {
+      const id = (existing as any).id as number;
+      catCache.set(key, id);
+      return id;
+    }
+
+    const { data: created, error: e2 } = await ctx.admin
+      .from("category")
+      .insert({ name })
+      .select("id")
+      .single();
+
+    if (e2) {
+      console.log("category insert error:", e2.message || e2);
+      return null;
+    }
+
+    const id = (created as any).id as number;
+    catCache.set(key, id);
+    return id;
+  };
+
+  const toInsert: any[] = [];
+
+  for (const r of rows) {
+    const row = r as any;
+
+    const rawDate = row.date ?? row.FECHA ?? row.fecha;
+    const rawAmount = row.amount ?? row.MONTO ?? row.monto;
+    const rawDesc = row.description ?? row.DESCRIPCION ?? row.descripcion;
+
+    const parsedAmount = parseAmountCLP(rawAmount);
+    if (parsedAmount === null || parsedAmount === 0) continue;
+
+    const type = parsedAmount < 0 ? "expense" : "income";
+    const occurred_at = normalizeDate(rawDate);
+    const description =
+      typeof rawDesc === "string" && rawDesc.trim().length > 0
+        ? rawDesc.trim()
+        : type === "income"
+        ? "Ingreso"
+        : "Gasto";
+
+    const category_id = await getCategoryId(description);
+
+    toInsert.push({
+      user_id: pid,
+      type,
+      amount: parsedAmount,
+      description,
+      category_id,
+      occurred_at,
+    });
+  }
+
+  if (!toInsert.length) {
+    return jsonOK({ imported: 0 });
+  }
+
+  const { error } = await ctx.admin.from("transaction").insert(toInsert);
+  if (error) return jsonErr(error.message, 400);
+
+  return jsonOK({ imported: toInsert.length });
 }
 
 /* ────────────────────────────────── GOALS ───────────────────────────────── */
@@ -365,7 +618,7 @@ async function createGoal(req: Request, ctx: Ctx) {
     .single();
 
   if (error) return jsonErr(error.message, 400);
-  return jsonOK({ id: data.id }, 201);
+  return jsonOK({ id: (data as any).id }, 201);
 }
 
 async function updateGoal(req: Request, ctx: Ctx, goalId: number) {
@@ -610,7 +863,6 @@ async function chatSend(req: Request, ctx: Ctx) {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return withCORS(jsonOK("ok"));
 
-  // Vars de entorno necesarias
   const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
   const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
   const SERVICE_ROLE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
@@ -618,51 +870,49 @@ Deno.serve(async (req) => {
     return withCORS(jsonErr("Faltan variables de entorno de Supabase", 500));
   }
 
-  // Normalizar path (la función se llama "api")
   const url = new URL(req.url);
   let path = url.pathname;
-  path = path.replace(/^\/functions\/v1/, ""); // en local
-  if (!path.startsWith("/api")) path = "/api" + path; // asegurar prefijo /api
+  path = path.replace(/^\/functions\/v1/, "");
+  if (!path.startsWith("/api")) path = "/api" + path;
   const p = path.replace(/^\/api/, "") || "/";
 
-  // Log
   console.log(`[api] ${req.method} ${p}`);
 
-  // Healthcheck público
+  // Healthcheck
   if (p === "/health" && (req.method === "GET" || req.method === "HEAD")) {
     return withCORS(jsonOK({ ok: true, time: new Date().toISOString() }));
   }
 
-  // Clients
   const sb = createClient(SUPABASE_URL, ANON_KEY, {
     global: { headers: { Authorization: req.headers.get("Authorization") ?? "" } },
   });
   const admin = createClient(SUPABASE_URL, SERVICE_ROLE);
 
-  // User actual (si hay bearer)
   const { data: auth } = await sb.auth.getUser();
   const user: UserLike = auth?.user ?? null;
   const ctx: Ctx = { sb, admin, user, profileId: null };
 
   try {
-    // ─── AUTH
+    // AUTH
     if (p === "/auth/login" && req.method === "POST") return withCORS(await authLogin(req, ctx));
     if (p === "/auth/register" && req.method === "POST") return withCORS(await authRegister(req, ctx));
     if (p === "/auth/me" && req.method === "GET") return withCORS(await authMe(req, ctx));
     if (p === "/auth/logout" && req.method === "POST") return withCORS(jsonOK({ ok: true }));
 
-    // ─── PROFILE
+    // PROFILE
     if (p === "/profile" && req.method === "GET") return withCORS(await getProfile(req, ctx));
     if (p === "/profile" && req.method === "PUT") return withCORS(await updateProfile(req, ctx));
-    if (p === "/profile/avatar" && req.method === "POST") return withCORS(await uploadAvatar(req, ctx)); // ⬅️ NUEVO
+    if (p === "/profile/avatar" && req.method === "POST") return withCORS(await uploadAvatar(req, ctx));
 
-    // ─── TRANSACTIONS
+    // TRANSACTIONS
     if (p === "/transactions" && req.method === "GET") return withCORS(await listTransactions(req, ctx));
     if (p === "/transactions" && req.method === "POST") return withCORS(await createTransaction(req, ctx));
+    if (p === "/transactions/import" && req.method === "POST")
+      return withCORS(await importTransactions(req, ctx));
     if (p.startsWith("/transactions/summary/month") && req.method === "GET")
       return withCORS(await summaryMonth(req, ctx));
 
-    // ─── GOALS
+    // GOALS
     if (p === "/goals" && req.method === "GET") return withCORS(await listGoals(req, ctx));
     if (p === "/goals" && req.method === "POST") return withCORS(await createGoal(req, ctx));
 
@@ -679,26 +929,29 @@ Deno.serve(async (req) => {
       return withCORS(await listContributions(req, ctx, Number(mListContrib[1])));
     }
 
-    // ─── NEWS
+    // NEWS
     if (p === "/news/rates" && req.method === "GET") return withCORS(await newsRates(req, ctx));
     if (p === "/news/feed" && req.method === "GET") return withCORS(await newsFeed(req, ctx));
 
-    // ─── RECOMMENDATIONS
+    // RECOMMENDATIONS
     if (p === "/recommendations" && req.method === "GET")
       return withCORS(await listRecommendations(req, ctx));
 
-    // ─── PUSH TOKENS
+    // PUSH TOKENS
     if (p === "/push/register" && req.method === "POST")
       return withCORS(await pushRegister(req, ctx));
 
-    // ─── CHAT
+    // CHAT
     if (p === "/chat" && req.method === "GET") return withCORS(await chatHistory(req, ctx));
     if ((p === "/chat/message" || p === "/chat") && req.method === "POST")
       return withCORS(await chatSend(req, ctx));
 
     return withCORS(jsonErr(`Not Found: ${p}`, 404));
   } catch (e: unknown) {
-    const msg = (e && typeof e === "object" && "message" in e) ? String((e as any).message) : "Internal error";
+    const msg =
+      e && typeof e === "object" && "message" in e
+        ? String((e as any).message)
+        : "Internal error";
     console.log("[api][error]", msg);
     return withCORS(jsonErr(msg, 400));
   }

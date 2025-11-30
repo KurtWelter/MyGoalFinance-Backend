@@ -2,12 +2,13 @@
   "$schema": "https://deno.land/x/deno/cli/schemas/config-file.v1.json",
   "compilerOptions": { "lib": ["deno.window", "deno.ns"] },
   "imports": {
-    "@supabase/supabase-js": "npm:@supabase/supabase-js@2"
-
+    "@supabase/supabase-js": "npm:@supabase/supabase-js@2",
+    "xlsx": "npm:xlsx@0.18.5",
+    "csv-parse/sync": "npm:csv-parse@5.5.6/sync"
   },
   "lint": {
     "rules": {
-      "exclude": ["no-explicit-any"] 
+      "exclude": ["no-explicit-any"]
     }
   }
 }
