@@ -1,22 +1,24 @@
 // supabase/functions/api/index.ts
 // API unificada para MyGoalFinance (auth, profile, transactions, goals, news,
-// recommendations, chat con GROQ y push).
+// recommendations, chat con GROQ, push, depósitos Webpay y retiros).
 
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import * as XLSX from "npm:xlsx";
-import { parse as parseCsv } from "npm:csv-parse/sync";
+import * as XLSX from "xlsx";
+import { parse as parseCsv } from "csv-parse/sync";
 
 /* ───────────────────────────── Tipos y helpers base ───────────────────────────── */
 
-type UserLike = {
-  id: string;
-  email?: string | null;
-  user_metadata?: Record<string, unknown> | null;
-} | null;
+type UserLike =
+  | {
+      id: string;
+      email?: string | null;
+      user_metadata?: Record<string, unknown> | null;
+    }
+  | null;
 
 type Ctx = {
-  sb: SupabaseClient;      // cliente con token del usuario (RLS activo)
-  admin: SupabaseClient;   // service-role (sin RLS). ¡Usar con filtros!
+  sb: SupabaseClient; // cliente con token del usuario (RLS activo)
+  admin: SupabaseClient; // service-role (sin RLS). ¡Usar con filtros!
   user: UserLike;
   profileId: number | null;
 };
@@ -29,7 +31,10 @@ const EMAIL_REDIRECT_TO =
 function withCORS(res: Response) {
   const h = new Headers(res.headers);
   h.set("Access-Control-Allow-Origin", "*");
-  h.set("Access-Control-Allow-Headers", "authorization, x-client-info, apikey, content-type");
+  h.set(
+    "Access-Control-Allow-Headers",
+    "authorization, x-client-info, apikey, content-type",
+  );
   h.set("Access-Control-Allow-Methods", "GET,POST,PATCH,PUT,DELETE,OPTIONS");
   return new Response(res.body, { status: res.status, headers: h });
 }
@@ -62,7 +67,10 @@ function monthToRange(ym?: string) {
   const [y, m] = ym.split("-").map(Number);
   const from = `${y}-${String(m).padStart(2, "0")}-01`;
   const last = new Date(y, m, 0).getDate();
-  const to = `${y}-${String(m).padStart(2, "0")}-${String(last).padStart(2, "0")}`;
+  const to = `${y}-${String(m).padStart(2, "0")}-${String(last).padStart(
+    2,
+    "0",
+  )}`;
   return { from, to };
 }
 
@@ -120,7 +128,10 @@ async function authLogin(req: Request, ctx: Ctx) {
   const password = String(body?.password || "");
   if (!email || !password) return jsonErr("Faltan credenciales", 400);
 
-  const { data, error } = await ctx.sb.auth.signInWithPassword({ email, password });
+  const { data, error } = await ctx.sb.auth.signInWithPassword({
+    email,
+    password,
+  });
   if (error) return jsonErr(error.message || "Login inválido", 400);
 
   return jsonOK({
@@ -160,7 +171,11 @@ async function authRegister(req: Request, ctx: Ctx) {
 async function authMe(_req: Request, ctx: Ctx) {
   if (!ctx.user) return jsonErr("No autenticado", 401);
   const pid = await ensureProfileId(ctx);
-  const { data: profile } = await ctx.admin.from("user_profile").select("*").eq("id", pid).single();
+  const { data: profile } = await ctx.admin
+    .from("user_profile")
+    .select("*")
+    .eq("id", pid)
+    .single();
   return jsonOK({ user: ctx.user, profile });
 }
 
@@ -168,7 +183,11 @@ async function authMe(_req: Request, ctx: Ctx) {
 
 async function getProfile(_req: Request, ctx: Ctx) {
   const pid = await ensureProfileId(ctx);
-  const { data, error } = await ctx.admin.from("user_profile").select("*").eq("id", pid).single();
+  const { data, error } = await ctx.admin
+    .from("user_profile")
+    .select("*")
+    .eq("id", pid)
+    .single();
   if (error) return jsonErr(error.message, 400);
   return jsonOK(data);
 }
@@ -203,22 +222,25 @@ async function uploadAvatar(req: Request, ctx: Ctx) {
 
   const form = await req.formData();
   const file = form.get("file");
-  if (!(file instanceof File)) return jsonErr('Falta el archivo en el campo "file"', 400);
+  if (!(file instanceof File))
+    return jsonErr('Falta el archivo en el campo "file"', 400);
 
   const buf = new Uint8Array(await file.arrayBuffer());
   const mime = file.type || "image/jpeg";
 
   // Extensión simple por mime
-  const ext =
-    mime.includes("png") ? "png" :
-    mime.includes("webp") ? "webp" :
-    "jpg";
+  const ext = mime.includes("png")
+    ? "png"
+    : mime.includes("webp")
+    ? "webp"
+    : "jpg";
 
   // Ruta destino en el bucket
   const path = `avatars/${pid}/${Date.now()}.${ext}`;
 
   // Subir al bucket "avatars" (debe existir)
-  const { error: upErr } = await ctx.admin.storage
+  const { error: upErr } = await ctx.admin
+    .storage
     .from("avatars")
     .upload(path, buf, { contentType: mime, upsert: true });
 
@@ -229,7 +251,8 @@ async function uploadAvatar(req: Request, ctx: Ctx) {
   const publicUrl = (pub && (pub as any).publicUrl) || "";
 
   // Guardar en el perfil
-  await ctx.admin.from("user_profile")
+  await ctx.admin
+    .from("user_profile")
     .update({ avatar_url: publicUrl })
     .eq("id", pid);
 
@@ -272,22 +295,26 @@ async function createTransaction(req: Request, ctx: Ctx) {
 
   const type = body?.type === "expense" ? "expense" : "income";
   const rawAmount = Number(body?.amount || 0);
-  const amount = type === "expense" ? -Math.abs(rawAmount) : Math.abs(rawAmount);
+  const amount =
+    type === "expense" ? -Math.abs(rawAmount) : Math.abs(rawAmount);
   if (!(Math.abs(amount) > 0)) return jsonErr("amount inválido", 400);
 
-  const description = (body?.description ? String(body.description) : "").trim() || null;
+  const description = (
+    body?.description ? String(body.description) : ""
+  ).trim() || null;
 
   // Acepta "occurred_at" (correcto) o "date" (compatibilidad)
   const occurred_at =
     String((body as any)?.occurred_at || (body as any)?.date || "").trim() ||
     new Date().toISOString().slice(0, 10);
 
-  const payload: Record<string, unknown> = {
+  const payload: any = {
     user_id: pid,
     type,
     amount,
     description,
     occurred_at,
+    category_id: null as number | null,
   };
 
   // opcionalmente aceptar category_id al crear manualmente
@@ -305,30 +332,63 @@ async function createTransaction(req: Request, ctx: Ctx) {
   return jsonOK({ id: (data as any).id }, 201);
 }
 
+/**
+ * Resumen mensual para dashboard:
+ *
+ *  - inc / exp / net → SOLO movimientos "Excel"
+ *      (todo lo que NO sea Depósito Webpay ni Retiro)
+ *
+ *  - deposit_month / withdraw_month → depósitos Webpay y retiros del mes
+ *  - balance / account_balance → saldo total acumulado (depósitos - retiros)
+ *
+ *  Además devolvemos alias para que el front sea tolerante:
+ *    - deposits, withdrawals
+ *    - inc_excel, exp_excel, net_excel
+ */
 async function summaryMonth(req: Request, ctx: Ctx) {
   const pid = await ensureProfileId(ctx);
   const url = new URL(req.url);
   const month = url.searchParams.get("month") || undefined;
   const range = monthToRange(month);
 
+  // Datos SOLO del mes
   const { data, error } = await ctx.admin
     .from("transaction")
-    .select("amount,type,category_id")
+    .select("amount,type,category_id,description")
     .eq("user_id", pid)
     .gte("occurred_at", range.from)
     .lte("occurred_at", range.to);
 
   if (error) return jsonErr(error.message, 400);
 
-  let inc = 0;
-  let exp = 0;
+  let incExcel = 0;
+  let expExcel = 0;
+  let depositMonth = 0;
+  let withdrawMonth = 0;
+
   const byCat = new Map<number, number>();
 
   for (const t of data || []) {
     const v = Number((t as any).amount || 0);
     const cat = (t as any).category_id as number | null;
-    if (v >= 0) inc += v;
-    else exp += Math.abs(v);
+    const desc = String((t as any).description || "").toLowerCase();
+
+    const isDeposit =
+      desc.includes("depósito webpay") || desc.includes("deposito webpay");
+    const isWithdraw = desc.startsWith("retiro");
+
+    if (isDeposit) {
+      depositMonth += Math.max(0, v);
+      continue; // no contarlo como Excel
+    }
+    if (isWithdraw) {
+      withdrawMonth += Math.abs(v);
+      continue; // no contarlo como Excel
+    }
+
+    // 👉 Todo lo demás: "Excel"
+    if (v >= 0) incExcel += v;
+    else expExcel += Math.abs(v);
 
     if (cat != null) {
       const prev = byCat.get(cat) ?? 0;
@@ -336,19 +396,62 @@ async function summaryMonth(req: Request, ctx: Ctx) {
     }
   }
 
-  const net = inc - exp;
-  const byCategory = Array.from(byCat.entries()).map(([category_id, total]) => ({
-    category_id,
-    total,
-  }));
+  const netExcel = incExcel - expExcel;
+
+  // Saldo acumulado total: depósitos Webpay - retiros
+  const { data: allMovs } = await ctx.admin
+    .from("transaction")
+    .select("amount,description")
+    .eq("user_id", pid);
+
+  let totalDeposits = 0;
+  let totalWithdraws = 0;
+
+  for (const t of allMovs || []) {
+    const v = Number((t as any).amount || 0);
+    const desc = String((t as any).description || "").toLowerCase();
+
+    const isDeposit =
+      desc.includes("depósito webpay") || desc.includes("deposito webpay");
+    const isWithdraw = desc.startsWith("retiro");
+
+    if (isDeposit) totalDeposits += Math.max(0, v);
+    else if (isWithdraw) totalWithdraws += Math.abs(v);
+  }
+
+  const balance = totalDeposits - totalWithdraws;
+
+  const byCategory = Array.from(byCat.entries()).map(
+    ([category_id, total]) => ({
+      category_id,
+      total,
+    }),
+  );
 
   return jsonOK({
     month: month || "",
-    inc,
-    exp,
-    net,
     from: range.from,
     to: range.to,
+
+    // Dashboard Home → SOLO Excel
+    inc: incExcel,
+    exp: expExcel,
+    net: netExcel,
+
+    // KPI extra para Transacciones
+    deposit_month: depositMonth,
+    withdraw_month: withdrawMonth,
+    balance,
+
+    // aliases para que el front no rompa
+    deposits: depositMonth,
+    withdrawals: withdrawMonth,
+    account_balance: balance,
+
+    inc_excel: incExcel,
+    exp_excel: expExcel,
+    net_excel: netExcel,
+
     byCategory,
   });
 }
@@ -411,7 +514,9 @@ async function importTransactions(req: Request, ctx: Ctx) {
             // Asumir Excel
             const wb = XLSX.read(buf, { type: "buffer" });
             const sheet = wb.Sheets[wb.SheetNames[0]];
-            rows = XLSX.utils.sheet_to_json(sheet, { defval: null }) as any[];
+            rows = XLSX.utils.sheet_to_json(sheet, {
+              defval: null,
+            }) as any[];
           }
         } catch (e) {
           console.log("Error parseando archivo de import:", e);
@@ -571,8 +676,86 @@ async function importTransactions(req: Request, ctx: Ctx) {
   return jsonOK({ imported: toInsert.length });
 }
 
-/* ────────────────────────────────── GOALS ───────────────────────────────── */
+/* ─────────────────────────────── WALLET / RETIROS ─────────────────────────────── */
 
+async function walletWithdraw(req: Request, ctx: Ctx) {
+  const pid = await ensureProfileId(ctx);
+  const body = await readJson(req);
+  const amount = Number(body?.amount || 0);
+  const note =
+    typeof body?.note === "string" ? String(body.note).trim() : "";
+
+  if (!(amount > 0)) return jsonErr("amount debe ser > 0", 400);
+
+  // Calcular saldo actual: depósitos Webpay - retiros
+  const { data, error } = await ctx.admin
+    .from("transaction")
+    .select("amount,description")
+    .eq("user_id", pid);
+
+  if (error) return jsonErr(error.message, 400);
+
+  let totalDeposits = 0;
+  let totalWithdraws = 0;
+
+  for (const t of data || []) {
+    const v = Number((t as any).amount || 0);
+    const desc = String((t as any).description || "").toLowerCase();
+
+    const isDeposit =
+      desc.includes("depósito webpay") || desc.includes("deposito webpay");
+    const isWithdraw = desc.startsWith("retiro");
+
+    if (isDeposit) totalDeposits += Math.max(0, v);
+    else if (isWithdraw) totalWithdraws += Math.abs(v);
+  }
+
+  const balance = totalDeposits - totalWithdraws;
+  if (amount > balance) {
+    return jsonErr("No tienes saldo suficiente para retirar ese monto", 400);
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const description = note ? `Retiro: ${note}` : "Retiro";
+
+  const { error: insErr } = await ctx.admin.from("transaction").insert({
+    user_id: pid,
+    type: "expense",
+    amount: -Math.abs(amount),
+    description,
+    occurred_at: today,
+    category_id: null,
+  });
+
+  if (insErr) return jsonErr(insErr.message, 400);
+
+  return jsonOK({ ok: true, balance: balance - amount });
+}
+
+/* ────────────────────────────────── GOALS ───────────────────────────────── */
+// GET /goals/contributions/:goalId
+async function listContributions(_req: Request, ctx: Ctx, goalId: number) {
+  const pid = await ensureProfileId(ctx);
+
+  // validar ownership
+  const { data: g, error: e0 } = await ctx.admin
+    .from("financial_goal")
+    .select("user_id")
+    .eq("id", goalId)
+    .single();
+  if (e0) return jsonErr(e0.message, 400);
+  if (!g || Number((g as any).user_id) !== pid)
+    return jsonErr("Meta no encontrada", 404);
+
+  const { data, error } = await ctx.admin
+    .from("goal_contribution")
+    .select("*")
+    .eq("goal_id", goalId)
+    .order("created_at", { ascending: false });
+
+  if (error) return jsonErr(error.message, 400);
+  return jsonOK(data || []);
+}
 async function listGoals(_req: Request, ctx: Ctx) {
   const pid = await ensureProfileId(ctx);
   const { data, error } = await ctx.admin
@@ -654,22 +837,56 @@ async function contributeGoal(req: Request, ctx: Ctx, goalId: number) {
   const body = await readJson(req);
   const amount = Number(body?.amount || 0);
   const note = body?.note ? String(body.note) : null;
+
   if (!(amount > 0)) return jsonErr("amount debe ser > 0", 400);
 
-  // 1) Confirmar que la meta es del usuario
+  // 1) Confirmar que la meta es del usuario y obtener datos actuales
   const { data: g, error: e0 } = await ctx.admin
     .from("financial_goal")
-    .select("user_id,current_amount")
+    .select("user_id,current_amount,target_amount")
     .eq("id", goalId)
     .single();
+
   if (e0) return jsonErr(e0.message, 400);
-  if (!g || Number((g as any).user_id) !== pid) return jsonErr("Meta no encontrada", 404);
+  if (!g || Number((g as any).user_id) !== pid)
+    return jsonErr("Meta no encontrada", 404);
 
-  // 2) Insertar contribución (si tienes tabla goal_contribution)
-  await ctx.admin.from("goal_contribution").insert({ goal_id: goalId, amount, note });
+  const current = Number((g as any).current_amount || 0);
+  const target = Number((g as any).target_amount || 0);
 
-  // 3) Actualizar current_amount de la meta
-  const next = Number((g as any).current_amount || 0) + amount;
+  // Si la meta ya está completa, no dejamos aportar más
+  if (target > 0 && current >= target) {
+    return jsonErr("Esta meta ya está completada, no puedes aportar más.", 400);
+  }
+
+  // 2) Calcular cuánto se puede aportar realmente sin pasarse del objetivo
+  let applied = amount;
+
+  if (target > 0) {
+    const remaining = target - current; // lo que falta para llegar a la meta
+
+    if (remaining <= 0) {
+      return jsonErr("Esta meta ya está completada, no queda monto disponible.", 400);
+    }
+
+    // Si el usuario intenta aportar más de lo que falta, recortamos al máximo posible
+    if (amount > remaining) {
+      applied = remaining;
+    }
+  }
+
+  if (!(applied > 0)) {
+    return jsonErr("No queda monto disponible para esta meta.", 400);
+  }
+
+  // 3) Insertar contribución (registramos solo lo efectivamente aplicado)
+  await ctx.admin
+    .from("goal_contribution")
+    .insert({ goal_id: goalId, amount: applied, note });
+
+  // 4) Actualizar current_amount de la meta sin sobrepasar el target
+  const next = current + applied;
+
   const { data: updated, error: e2 } = await ctx.admin
     .from("financial_goal")
     .update({ current_amount: next })
@@ -677,33 +894,12 @@ async function contributeGoal(req: Request, ctx: Ctx, goalId: number) {
     .eq("user_id", pid)
     .select()
     .single();
+
   if (e2) return jsonErr(e2.message, 400);
 
   return jsonOK(updated);
 }
 
-// GET /goals/contributions/:goalId
-async function listContributions(_req: Request, ctx: Ctx, goalId: number) {
-  const pid = await ensureProfileId(ctx);
-
-  // validar ownership
-  const { data: g, error: e0 } = await ctx.admin
-    .from("financial_goal")
-    .select("user_id")
-    .eq("id", goalId)
-    .single();
-  if (e0) return jsonErr(e0.message, 400);
-  if (!g || Number((g as any).user_id) !== pid) return jsonErr("Meta no encontrada", 404);
-
-  const { data, error } = await ctx.admin
-    .from("goal_contribution")
-    .select("*")
-    .eq("goal_id", goalId)
-    .order("created_at", { ascending: false });
-
-  if (error) return jsonErr(error.message, 400);
-  return jsonOK(data || []);
-}
 
 /* ─────────────────────────────────── NEWS ─────────────────────────────────── */
 
@@ -806,7 +1002,8 @@ async function chatSend(req: Request, ctx: Ctx) {
   // 2) llamar a GROQ
   const GROQ_API_KEY = Deno.env.get("GROQ_API_KEY") ?? "";
   const GROQ_MODEL = Deno.env.get("GROQ_MODEL") ?? "llama-3.1-8b-instant";
-  if (!GROQ_API_KEY) return jsonErr("Falta GROQ_API_KEY en variables de entorno", 500);
+  if (!GROQ_API_KEY)
+    return jsonErr("Falta GROQ_API_KEY en variables de entorno", 500);
 
   // contexto breve a partir del historial reciente
   const { data: lastMsgs } = await ctx.admin
@@ -818,24 +1015,30 @@ async function chatSend(req: Request, ctx: Ctx) {
 
   const msgs = (lastMsgs || [])
     .reverse()
-    .map((m: any) => ({ role: m.sender === "user" ? "user" : "assistant", content: String(m.message || "") }));
+    .map((m: any) => ({
+      role: m.sender === "user" ? "user" : "assistant",
+      content: String(m.message || ""),
+    }));
 
   msgs.push({ role: "user", content: message });
 
   let botText = "Entendido.";
   try {
-    const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${GROQ_API_KEY}`,
-        "Content-Type": "application/json",
+    const resp = await fetch(
+      "https://api.groq.com/openai/v1/chat/completions",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${GROQ_API_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: GROQ_MODEL,
+          messages: msgs,
+          temperature: 0.3,
+        }),
       },
-      body: JSON.stringify({
-        model: GROQ_MODEL,
-        messages: msgs,
-        temperature: 0.3,
-      }),
-    });
+    );
 
     const out: any = await resp.json().catch(() => ({}));
     botText =
@@ -843,7 +1046,8 @@ async function chatSend(req: Request, ctx: Ctx) {
       out?.choices?.[0]?.message?.content ||
       "🤖";
   } catch (_e) {
-    botText = "Tuve un problema para generar la respuesta, intenta de nuevo.";
+    botText =
+      "Tuve un problema para generar la respuesta, intenta de nuevo.";
   }
 
   // 3) guardar respuesta del bot
@@ -858,7 +1062,7 @@ async function chatSend(req: Request, ctx: Ctx) {
   return jsonOK({ user: userMsg, bot: botMsg });
 }
 
-/* ────────────────────────────────── ROUTER ───────────────────────────────── */
+/* ───────────────────────────────── ROUTER ───────────────────────────────── */
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return withCORS(jsonOK("ok"));
@@ -884,7 +1088,9 @@ Deno.serve(async (req) => {
   }
 
   const sb = createClient(SUPABASE_URL, ANON_KEY, {
-    global: { headers: { Authorization: req.headers.get("Authorization") ?? "" } },
+    global: {
+      headers: { Authorization: req.headers.get("Authorization") ?? "" },
+    },
   });
   const admin = createClient(SUPABASE_URL, SERVICE_ROLE);
 
@@ -892,33 +1098,185 @@ Deno.serve(async (req) => {
   const user: UserLike = auth?.user ?? null;
   const ctx: Ctx = { sb, admin, user, profileId: null };
 
+  // Helpers Webpay dentro del scope del router
+  async function getWebpayConfig() {
+    const commerce = Deno.env.get("TRANSBANK_COMMERCE_CODE") ?? "";
+    const apiKey = Deno.env.get("TRANSBANK_API_KEY") ?? "";
+    const base =
+      Deno.env.get("WEBPAY_BASE_URL") ??
+      "https://webpay3gint.transbank.cl";
+    if (!commerce || !apiKey) throw new Error("Faltan credenciales de Webpay");
+    return { commerce, apiKey, base };
+  }
+
+  async function webpayCreateTransaction(
+    amount: number,
+    buy_order: string,
+    session_id: string,
+    return_url: string,
+  ) {
+    const { commerce, apiKey, base } = await getWebpayConfig();
+    const wurl = `${base}/rswebpaytransaction/api/webpay/v1.2/transactions`;
+    const res = await fetch(wurl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Tbk-Api-Key-Id": commerce,
+        "Tbk-Api-Key-Secret": apiKey,
+      },
+      body: JSON.stringify({ amount, buy_order, session_id, return_url }),
+    });
+    const txt = await res.text();
+    if (!res.ok)
+      throw new Error((JSON.parse(txt) as any)?.error || `HTTP ${res.status}`);
+    const j = JSON.parse(txt);
+    const token: string = j.token;
+    const wbUrl: string = j.url;
+    return { token, url: `${wbUrl}?token_ws=${token}` };
+  }
+
+  async function webpayCommit(token: string) {
+    const { commerce, apiKey, base } = await getWebpayConfig();
+    const wurl = `${base}/rswebpaytransaction/api/webpay/v1.2/transactions/${token}`;
+    const res = await fetch(wurl, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "Tbk-Api-Key-Id": commerce,
+        "Tbk-Api-Key-Secret": apiKey,
+      },
+    });
+    const txt = await res.text();
+    if (!res.ok)
+      throw new Error((JSON.parse(txt) as any)?.error || `HTTP ${res.status}`);
+    return JSON.parse(txt);
+  }
+
   try {
-    // AUTH
-    if (p === "/auth/login" && req.method === "POST") return withCORS(await authLogin(req, ctx));
-    if (p === "/auth/register" && req.method === "POST") return withCORS(await authRegister(req, ctx));
-    if (p === "/auth/me" && req.method === "GET") return withCORS(await authMe(req, ctx));
-    if (p === "/auth/logout" && req.method === "POST") return withCORS(jsonOK({ ok: true }));
+    // ───────────────────────────── WEBPAY: CREAR DEPÓSITO ─────────────────────────────
+    if (p === "/payments/deposit" && req.method === "POST") {
+      const pid = await ensureProfileId(ctx);
+      const body = await readJson(req);
+      const amount = Number(body?.amount || 0);
+      if (!(amount > 0)) return withCORS(jsonErr("amount debe ser > 0", 400));
 
-    // PROFILE
-    if (p === "/profile" && req.method === "GET") return withCORS(await getProfile(req, ctx));
-    if (p === "/profile" && req.method === "PUT") return withCORS(await updateProfile(req, ctx));
-    if (p === "/profile/avatar" && req.method === "POST") return withCORS(await uploadAvatar(req, ctx));
+      const origin = new URL(req.url).origin;
+      const retBase =
+        Deno.env.get("WEBPAY_RETURN_URL") ||
+        `${origin}/functions/v1/api/payments/webpay/return`;
 
-    // TRANSACTIONS
-    if (p === "/transactions" && req.method === "GET") return withCORS(await listTransactions(req, ctx));
-    if (p === "/transactions" && req.method === "POST") return withCORS(await createTransaction(req, ctx));
+      const depId =
+        "dep_" +
+        Date.now().toString(36) +
+        "_" +
+        Math.random().toString(36).slice(2, 8);
+
+      try {
+        const t = await webpayCreateTransaction(
+          amount,
+          depId,
+          String(pid),
+          retBase,
+        );
+        return withCORS(
+          jsonOK(
+            {
+              provider: "webpay",
+              deposit_id: depId,
+              token: t.token,
+              payment_url: t.url,
+            },
+            201,
+          ),
+        );
+      } catch (e) {
+        const msg = (e as any)?.message || "No se pudo crear el depósito";
+        return withCORS(jsonErr(msg, 400));
+      }
+    }
+
+    // ───────────────────────────── WEBPAY: RETURN URL ─────────────────────────────
+    if (
+      p === "/payments/webpay/return" &&
+      (req.method === "GET" || req.method === "POST")
+    ) {
+      const u = new URL(req.url);
+      const body = await readJson(req).catch(() => ({}));
+      const token = String(
+        u.searchParams.get("token_ws") || (body as any)?.token_ws || "",
+      );
+      if (!token) return withCORS(jsonErr("Falta token_ws", 400));
+
+      try {
+        const commit = await webpayCommit(token);
+        if (String(commit?.status).toUpperCase() !== "AUTHORIZED") {
+          return withCORS(jsonOK({ ok: false, status: commit?.status }));
+        }
+        const amount = Number(commit?.amount || 0);
+        const userId = Number(commit?.session_id || 0);
+        if (!userId || !amount) return withCORS(jsonOK({ ok: false }));
+
+        const today = new Date().toISOString().slice(0, 10);
+        const { error } = await ctx.admin.from("transaction").insert({
+          user_id: userId,
+          amount,
+          type: "income",
+          description: "Depósito Webpay",
+          occurred_at: today,
+        });
+        if (error) return withCORS(jsonErr(error.message, 400));
+
+        // Simple respuesta JSON (puedes cambiar por HTML que redirija a tu app)
+        return withCORS(jsonOK({ ok: true }));
+      } catch (e) {
+        const msg = (e as any)?.message || "Commit Webpay falló";
+        return withCORS(jsonErr(msg, 400));
+      }
+    }
+
+    // ───────────────────────────── AUTH ─────────────────────────────
+    if (p === "/auth/login" && req.method === "POST")
+      return withCORS(await authLogin(req, ctx));
+    if (p === "/auth/register" && req.method === "POST")
+      return withCORS(await authRegister(req, ctx));
+    if (p === "/auth/me" && req.method === "GET")
+      return withCORS(await authMe(req, ctx));
+    if (p === "/auth/logout" && req.method === "POST")
+      return withCORS(jsonOK({ ok: true }));
+
+    // ───────────────────────────── PROFILE ─────────────────────────────
+    if (p === "/profile" && req.method === "GET")
+      return withCORS(await getProfile(req, ctx));
+    if (p === "/profile" && req.method === "PUT")
+      return withCORS(await updateProfile(req, ctx));
+    if (p === "/profile/avatar" && req.method === "POST")
+      return withCORS(await uploadAvatar(req, ctx));
+
+    // ───────────────────────────── TRANSACTIONS ─────────────────────────────
+    if (p === "/transactions" && req.method === "GET")
+      return withCORS(await listTransactions(req, ctx));
+    if (p === "/transactions" && req.method === "POST")
+      return withCORS(await createTransaction(req, ctx));
     if (p === "/transactions/import" && req.method === "POST")
       return withCORS(await importTransactions(req, ctx));
     if (p.startsWith("/transactions/summary/month") && req.method === "GET")
       return withCORS(await summaryMonth(req, ctx));
 
-    // GOALS
-    if (p === "/goals" && req.method === "GET") return withCORS(await listGoals(req, ctx));
-    if (p === "/goals" && req.method === "POST") return withCORS(await createGoal(req, ctx));
+    // ───────────────────────────── WALLET / RETIROS ─────────────────────────────
+    if (p === "/wallet/withdraw" && req.method === "POST")
+      return withCORS(await walletWithdraw(req, ctx));
+
+    // ───────────────────────────── GOALS ─────────────────────────────
+    if (p === "/goals" && req.method === "GET")
+      return withCORS(await listGoals(req, ctx));
+    if (p === "/goals" && req.method === "POST")
+      return withCORS(await createGoal(req, ctx));
 
     const mGoal = p.match(/^\/goals\/(\d+)$/);
-    if (mGoal && req.method === "PATCH") return withCORS(await updateGoal(req, ctx, Number(mGoal[1])));
-    if (mGoal && req.method === "DELETE") return withCORS(await deleteGoal(req, ctx, Number(mGoal[1])));
+    if (mGoal && req.method === "PATCH")
+      return withCORS(await updateGoal(req, ctx, Number(mGoal[1])));
+    if (mGoal && req.method === "DELETE")
+      return withCORS(await deleteGoal(req, ctx, Number(mGoal[1])));
 
     const mContrib = p.match(/^\/goals\/(\d+)\/contribute$/);
     if (mContrib && req.method === "POST")
@@ -926,23 +1284,28 @@ Deno.serve(async (req) => {
 
     const mListContrib = p.match(/^\/goals\/contributions\/(\d+)$/);
     if (mListContrib && req.method === "GET") {
-      return withCORS(await listContributions(req, ctx, Number(mListContrib[1])));
+      return withCORS(
+        await listContributions(req, ctx, Number(mListContrib[1])),
+      );
     }
 
-    // NEWS
-    if (p === "/news/rates" && req.method === "GET") return withCORS(await newsRates(req, ctx));
-    if (p === "/news/feed" && req.method === "GET") return withCORS(await newsFeed(req, ctx));
+    // ───────────────────────────── NEWS ─────────────────────────────
+    if (p === "/news/rates" && req.method === "GET")
+      return withCORS(await newsRates(req, ctx));
+    if (p === "/news/feed" && req.method === "GET")
+      return withCORS(await newsFeed(req, ctx));
 
-    // RECOMMENDATIONS
+    // ───────────────────────────── RECOMMENDATIONS ─────────────────────────────
     if (p === "/recommendations" && req.method === "GET")
       return withCORS(await listRecommendations(req, ctx));
 
-    // PUSH TOKENS
+    // ───────────────────────────── PUSH TOKENS ─────────────────────────────
     if (p === "/push/register" && req.method === "POST")
       return withCORS(await pushRegister(req, ctx));
 
-    // CHAT
-    if (p === "/chat" && req.method === "GET") return withCORS(await chatHistory(req, ctx));
+    // ───────────────────────────── CHAT ─────────────────────────────
+    if (p === "/chat" && req.method === "GET")
+      return withCORS(await chatHistory(req, ctx));
     if ((p === "/chat/message" || p === "/chat") && req.method === "POST")
       return withCORS(await chatSend(req, ctx));
 
